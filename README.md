@@ -1,4 +1,11 @@
-﻿# MonitorLab 1.0.9 — by SHADNI
+# MonitorLab 1.0.9 — by SHADNI
+
+**Скачать сборку:** [MonitorLab-1.0.9.exe](https://github.com/SHADNI7/MonitorLab/raw/refs/heads/main/downloads/MonitorLab-1.0.9.exe) · [Исходники ZIP](https://github.com/SHADNI7/MonitorLab/raw/refs/heads/main/downloads/MonitorLab-1.0.9-Source.zip)
+
+SHA-256 EXE: 81be3684337719545ece1773df962bc52cdd4b9551009565d871be40a59e8aa2
+
+SHA-256 ZIP: 48ba54a2b40010a56ac877f3d295dad8d07389521a7c72003143b5e4ce118c0e
+
 
 Бесплатная автономная программа визуальной проверки изображения на любом экране Windows 10/11. 
 Запускается из EXE без установки, без интернета и прав администратора. Не изменяет настройки автоматически; управление в разделе Мастер + выполняется только по явно подтверждённой команде.
