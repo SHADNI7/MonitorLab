@@ -1,0 +1,99 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+using System.Xml;
+
+namespace MonitorLab {
+ sealed class HistoryRecord {
+  public string Id=Guid.NewGuid().ToString("N"),Label="",Stage="Снимок",ManualSettings="",Model="",Mode="",ColorMode="",Dpi="";
+  public DateTime TimeUtc=DateTime.UtcNow;public int[] Status=new int[TestInfo.All.Length];public string[] Notes=new string[TestInfo.All.Length];
+  public int Done{get{return Status.Count(x=>x!=0);}}
+  public string Row{get{return TimeUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm")+"  •  "+Stage+"  ·  "+Label;}}
+  public static HistoryRecord Create(string label,string stage,string manual,MonitorFacts facts,DisplayModeInfo mode,ManualChecklist state){
+   var r=new HistoryRecord{Label=label.Trim(),Stage=stage,ManualSettings=manual??"",Model=facts.Model,Mode=mode==null?"—":mode.Label,ColorMode=facts.ColorMode,Dpi=facts.Scale};Array.Copy(state.Status,r.Status,Math.Min(state.Status.Length,r.Status.Length));Array.Copy(state.Notes,r.Notes,Math.Min(state.Notes.Length,r.Notes.Length));return r;
+  }
+  public string Summary(){var b=new StringBuilder();b.AppendLine(Label+" • "+Stage);b.AppendLine("Дата: "+TimeUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"));b.AppendLine("Модель: "+Model);b.AppendLine("Режим Windows: "+Mode);b.AppendLine("Цветовой режим Windows: "+ColorMode+" • Масштаб: "+Dpi);b.AppendLine("Это ручные отметки, не аппаратные измерения.\n");if(!String.IsNullOrWhiteSpace(ManualSettings)){b.AppendLine("Записанные вручную параметры OSD:");b.AppendLine(ManualSettings);b.AppendLine();}
+   b.AppendLine("Отмечено "+Done+" из "+Status.Length);for(int i=0;i<Status.Length;i++){string st=Status[i]==1?"Подходит":Status[i]==2?"Нужна настройка":"Не проверено";b.AppendLine(TestInfo.All[i].Name+": "+st);if(!String.IsNullOrWhiteSpace(Notes[i]))b.AppendLine("  "+Notes[i]);}return b.ToString();}
+ }
+ sealed class HistoryLoad {
+  public readonly List<HistoryRecord> Records=new List<HistoryRecord>();public string Error="";
+ }
+ sealed class HistoryStore {
+  readonly string root;public HistoryStore(string path=null){root=path??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MonitorLab","Profiles");}
+  public static bool ValidId(string id){return id!=null&&Regex.IsMatch(id,@"\A[0-9a-f]{64}\z",RegexOptions.CultureInvariant);}
+  string PathFor(string id){if(!ValidId(id))throw new ArgumentException("Уникальный ID монитора недоступен.");return Path.Combine(root,id+".xml");}
+  static string Value(XmlElement e,string name,int max){XmlNode n=e.SelectSingleNode(name);string v=n==null?"":n.InnerText;return v.Length>max?v.Substring(0,max):v;}
+  static string Limit(string v,int max){v=v??"";return v.Length>max?v.Substring(0,max):v;}
+  public HistoryLoad Load(string id){
+   var result=new HistoryLoad();try{string path=PathFor(id);if(!File.Exists(path))return result;XmlDocument doc=new XmlDocument{XmlResolver=null};var settings=new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=4000000};
+    using(XmlReader r=XmlReader.Create(path,settings))doc.Load(r);if(doc.DocumentElement==null||doc.DocumentElement.Name!="monitorHistory")throw new InvalidDataException("Неверный формат истории.");
+    var seen=new HashSet<string>();foreach(XmlElement e in doc.DocumentElement.SelectNodes("record").OfType<XmlElement>()){
+     if(result.Records.Count>=100)throw new InvalidDataException("Слишком много записей.");string recId=e.GetAttribute("id"),st=e.GetAttribute("utc");DateTime t;if(!Regex.IsMatch(recId,@"\A[0-9a-f]{32}\z")||!seen.Add(recId)||!DateTime.TryParse(st,CultureInfo.InvariantCulture,DateTimeStyles.RoundtripKind,out t))throw new InvalidDataException("Повреждённая запись истории.");
+     var entry=new HistoryRecord{Id=recId,TimeUtc=t.ToUniversalTime(),Label=Value(e,"label",120),Stage=Value(e,"stage",40),ManualSettings=Value(e,"manual",3200),Model=Value(e,"model",160),Mode=Value(e,"mode",160),ColorMode=Value(e,"color",160),Dpi=Value(e,"dpi",80)};
+     foreach(XmlElement test in e.SelectNodes("test").OfType<XmlElement>()){int idx,status;if(Int32.TryParse(test.GetAttribute("index"),out idx)&&idx>=0&&idx<entry.Status.Length&&Int32.TryParse(test.GetAttribute("status"),out status)&&status>=0&&status<=2){entry.Status[idx]=status;entry.Notes[idx]=Limit(test.InnerText,1500);}}
+     result.Records.Add(entry);
+    }
+    result.Records.Sort((a,b)=>b.TimeUtc.CompareTo(a.TimeUtc));
+   }catch(Exception ex){result.Records.Clear();result.Error="История недоступна: "+ex.Message;}return result;
+  }
+  bool WriteAll(string id,List<HistoryRecord> entries,out string error){error="";string temp=null;try{string path=PathFor(id);if(entries.Count>100)throw new InvalidOperationException("Достигнут предел 100 записей. Удалите ненужные вручную.");Directory.CreateDirectory(root);temp=Path.Combine(root,"save-"+Guid.NewGuid().ToString("N")+".tmp");
+    using(var w=XmlWriter.Create(temp,new XmlWriterSettings{Indent=true,Encoding=new UTF8Encoding(false)})){w.WriteStartDocument();w.WriteStartElement("monitorHistory");w.WriteAttributeString("version","1");
+     foreach(var r in entries){w.WriteStartElement("record");w.WriteAttributeString("id",r.Id);w.WriteAttributeString("utc",r.TimeUtc.ToUniversalTime().ToString("o",CultureInfo.InvariantCulture));w.WriteElementString("label",Limit(r.Label,120));w.WriteElementString("stage",Limit(r.Stage,40));w.WriteElementString("manual",Limit(r.ManualSettings,3200));w.WriteElementString("model",Limit(r.Model,160));w.WriteElementString("mode",Limit(r.Mode,160));w.WriteElementString("color",Limit(r.ColorMode,160));w.WriteElementString("dpi",Limit(r.Dpi,80));for(int i=0;i<r.Status.Length;i++){if(r.Status[i]==0&&String.IsNullOrWhiteSpace(r.Notes[i]))continue;w.WriteStartElement("test");w.WriteAttributeString("index",i.ToString(CultureInfo.InvariantCulture));w.WriteAttributeString("status",r.Status[i].ToString(CultureInfo.InvariantCulture));w.WriteString(Limit(r.Notes[i],1500));w.WriteEndElement();}w.WriteEndElement();}
+     w.WriteEndElement();w.WriteEndDocument();}
+    if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);return true;
+   }catch(Exception ex){error=ex.Message;try{if(temp!=null&&File.Exists(temp))File.Delete(temp);}catch{}return false;}}
+  public bool Append(string id,HistoryRecord record,out string error){var existing=Load(id);if(existing.Error.Length>0){error=existing.Error;return false;}existing.Records.Add(record);return WriteAll(id,existing.Records,out error);}
+  public bool DeleteSelected(string id,IEnumerable<string> records,out string error){var existing=Load(id);if(existing.Error.Length>0){error=existing.Error;return false;}var selected=new HashSet<string>(records);var left=existing.Records.Where(x=>!selected.Contains(x.Id)).ToList();if(left.Count==existing.Records.Count){error="Записи не найдены.";return false;}return WriteAll(id,left,out error);}
+ }
+ sealed class HistoryEditor:Form {
+  public string EntryLabel,Stage,Manual;Palette p;float s;TextBox name,notes;Picker stage;Label top,sub,l1,l2,l3;RoundButton save,cancel;
+  public HistoryEditor(Palette palette,float scale,int done,int total){p=palette;s=scale;Text="MonitorLab · Сохранить ручной снимок";StartPosition=FormStartPosition.CenterParent;AutoScaleMode=AutoScaleMode.None;BackColor=p.Bg;MinimizeBox=false;MaximizeBox=false;Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Size=new Size(Math.Min(Screen.PrimaryScreen.WorkingArea.Width-36,(int)(700*s)),Math.Min(Screen.PrimaryScreen.WorkingArea.Height-35,(int)(570*s)));MinimumSize=new Size(500,390);
+   top=L("Новый ручной снимок",22,true);sub=L("Будут записаны выбранный монитор, режим Windows и "+done+" из "+total+" ручных отметок. Изменения настроек не применяются.",13,false);l1=L("Название",12,true);l2=L("Этап",12,true);l3=L("Параметры OSD и заметки (введите вручную)",12,true);
+   name=new TextBox{Text="Моя проверка",MaxLength=120,BorderStyle=BorderStyle.FixedSingle,Font=Art.Font(15*s),BackColor=p.Card,ForeColor=p.Text};Controls.Add(name);stage=new Picker{P=p,S=s};stage.Items.AddRange(new[]{"До настройки","После настройки","Снимок"});stage.SelectedIndex=0;Controls.Add(stage);
+   notes=new TextBox{Multiline=true,MaxLength=3200,ScrollBars=ScrollBars.Vertical,BorderStyle=BorderStyle.FixedSingle,Font=Art.Font(14*s),BackColor=p.Card,ForeColor=p.Text};Controls.Add(notes);
+   save=B("Сохранить",true);cancel=B("Отмена",false);cancel.Click+=(a,b)=>{DialogResult=DialogResult.Cancel;Close();};save.Click+=(a,b)=>{if(String.IsNullOrWhiteSpace(name.Text)){MessageBox.Show(this,"Введите название снимка.","MonitorLab");return;}EntryLabel=name.Text.Trim();Stage=stage.Items[stage.SelectedIndex].ToString();Manual=notes.Text;DialogResult=DialogResult.OK;Close();};CancelButton=cancel;AcceptButton=save;Resize+=(a,b)=>Arrange();Arrange();
+  }
+  Label L(string txt,float size,bool bold){var l=new Label{Text=txt,Font=Art.Font(size*s,bold?FontStyle.Bold:FontStyle.Regular),ForeColor=bold?p.Text:p.Dim,AutoSize=false,UseMnemonic=false};Controls.Add(l);return l;}
+  RoundButton B(string t,bool primary){var b=new RoundButton(t,primary){P=p,S=s};Controls.Add(b);return b;}
+  void Arrange(){int m=(int)(18*s),W=ClientSize.Width,H=ClientSize.Height,bh=(int)(40*s),half=(W-3*m)/2;top.SetBounds(m,m,W-2*m,(int)(34*s));sub.SetBounds(m,m+(int)(38*s),W-2*m,(int)(48*s));int y=m+(int)(92*s);l1.SetBounds(m,y,half,(int)(21*s));l2.SetBounds(2*m+half,y,half,(int)(21*s));name.SetBounds(m,y+(int)(24*s),half,(int)(34*s));stage.SetBounds(2*m+half,y+(int)(24*s),half,(int)(34*s));l3.SetBounds(m,y+(int)(69*s),W-2*m,(int)(25*s));int yy=y+(int)(96*s);notes.SetBounds(m,yy,W-2*m,Math.Max(45,H-yy-bh-2*m));cancel.SetBounds(W-m-(int)(254*s),H-m-bh,(int)(120*s),bh);save.SetBounds(W-m-(int)(126*s),H-m-bh,(int)(126*s),bh);}
+ }
+ sealed class HistoryCompareDialog:Form {
+  Palette p;float s;TextBox left,right;Label title,sub;RoundButton close;
+  public HistoryCompareDialog(Palette palette,float scale,HistoryRecord a,HistoryRecord b){p=palette;s=scale;Text="MonitorLab · Сравнение истории";StartPosition=FormStartPosition.CenterParent;AutoScaleMode=AutoScaleMode.None;BackColor=p.Bg;MinimizeBox=false;MaximizeBox=false;Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Size=new Size(Math.Min(Screen.PrimaryScreen.WorkingArea.Width-30,(int)(1040*s)),Math.Min(Screen.PrimaryScreen.WorkingArea.Height-35,(int)(780*s)));MinimumSize=new Size(620,430);
+   title=new Label{Text="До / после — ручное сравнение",Font=Art.Font(22*s,FontStyle.Bold),ForeColor=p.Text,AutoSize=false};sub=new Label{Text="Слева и справа сохранённые вручную снимки; программа не применяет настройки.",Font=Art.Font(13*s),ForeColor=p.Dim,AutoSize=false};
+   left=Box(a.Summary());right=Box(b.Summary());close=new RoundButton("Закрыть",true){P=p,S=s};close.Click+=(x,y)=>Close();Controls.Add(title);Controls.Add(sub);Controls.Add(close);ActiveControl=close;Resize+=(x,y)=>Arrange();Arrange();}
+  TextBox Box(string text){var t=new TextBox{Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,WordWrap=true,BackColor=p.Card,ForeColor=p.Text,BorderStyle=BorderStyle.FixedSingle,Font=Art.Font(14*s),Text=text.Replace("\n","\r\n").Replace("\r\r\n","\r\n")};Controls.Add(t);return t;}
+  void Arrange(){int m=(int)(18*s),W=ClientSize.Width,H=ClientSize.Height,bh=(int)(40*s),half=(W-3*m)/2;title.SetBounds(m,m,W-2*m,(int)(35*s));sub.SetBounds(m,m+(int)(39*s),W-2*m,(int)(32*s));int y=m+(int)(76*s);left.SetBounds(m,y,half,Math.Max(50,H-y-bh-2*m));right.SetBounds(2*m+half,y,half,Math.Max(50,H-y-bh-2*m));close.SetBounds(W-m-(int)(130*s),H-m-bh,(int)(130*s),bh);}
+ }
+ sealed class ProfileDialog:Form {
+  Palette p;float s;ManualChecklist checklist;HistoryStore store;Screen[] screens;MonitorFacts facts;HistoryLoad loaded=new HistoryLoad();Picker pick;Label title,sub,identity,selection;ListBox list;TextBox details;RoundButton save,compare,export,delete,close;bool updating;
+  public ProfileDialog(Palette palette,float scale,ManualChecklist state,int preferred,HistoryStore historyStore=null){p=palette;s=scale;checklist=state;store=historyStore??new HistoryStore();Text="MonitorLab · История мониторов";StartPosition=FormStartPosition.CenterParent;AutoScaleMode=AutoScaleMode.None;BackColor=p.Bg;MinimizeBox=false;MaximizeBox=false;Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);Size=new Size(Math.Min(Screen.PrimaryScreen.WorkingArea.Width-30,(int)(1050*s)),Math.Min(Screen.PrimaryScreen.WorkingArea.Height-35,(int)(790*s)));MinimumSize=new Size(650,430);
+   title=L("Профили и история",23,true);sub=L("Ручные снимки до/после. Сохраняются только по вашей кнопке, ничего не применяют.",13,false);identity=L("",13,true);selection=L("",13,false);
+   pick=new Picker{P=p,S=s};Controls.Add(pick);screens=Screen.AllScreens;for(int i=0;i<screens.Length;i++)pick.Items.Add(WindowsDisplay.ScreenLabel(screens[i],i));
+   list=new ListBox{BackColor=p.Card,ForeColor=p.Text,BorderStyle=BorderStyle.None,Font=Art.Font(13*s),IntegralHeight=false,SelectionMode=SelectionMode.MultiExtended,DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=(int)(35*s)};list.DrawItem+=(a,b)=>{if(b.Index<0)return;bool sel=(b.State&DrawItemState.Selected)!=0;using(var br=new SolidBrush(sel?p.CardHover:p.Card))b.Graphics.FillRectangle(br,b.Bounds);Art.Text(b.Graphics,list.Items[b.Index].ToString(),list.Font,sel?p.Text:p.Dim,new RectangleF(b.Bounds.X+8,b.Bounds.Y,b.Bounds.Width-12,b.Bounds.Height),StringAlignment.Near,StringAlignment.Center);};Controls.Add(list);details=new TextBox{Multiline=true,ReadOnly=true,WordWrap=true,ScrollBars=ScrollBars.Vertical,BorderStyle=BorderStyle.FixedSingle,Font=Art.Font(14*s),BackColor=p.Card,ForeColor=p.Text};Controls.Add(details);
+   save=B("Сохранить снимок",true);compare=B("Сравнить 2 записи",false);export=B("Экспорт…",false);delete=B("Удалить",false);close=B("Закрыть",false);HelpTips.Bind(pick,"История только для выбранного экземпляра монитора. При смене порта идентификатор может измениться.");HelpTips.Bind(identity,"Локальный отпечаток связывает записи с экземпляром монитора, без сохранения серийного номера.");HelpTips.Bind(list,"Ctrl/Shift — выбрать две записи для До/После. Снимки содержат только ваши ручные результаты.");HelpTips.Bind(save,"Явно сохраняет текущий ручной чек-лист, заметки и параметры OSD. Не применяет настройки.");HelpTips.Bind(compare,"Сравнивает два сохранённых снимка этого монитора без применения настроек.");HelpTips.Bind(export,"Сохраняет выбранные записи в TXT только в указанное вами место.");HelpTips.Bind(delete,"Удаляет только выбранные локальные снимки после подтверждения. Настройки монитора не меняются.");
+   pick.SelectedIndexChanged+=(a,b)=>LoadMonitor();list.SelectedIndexChanged+=(a,b)=>{if(!updating)SelectionChanged();};save.Click+=(a,b)=>Add();compare.Click+=(a,b)=>Compare();export.Click+=(a,b)=>Export();delete.Click+=(a,b)=>Delete();close.Click+=(a,b)=>Close();
+   pick.SelectedIndex=Math.Max(0,Math.Min(preferred,screens.Length-1));LoadMonitor();Resize+=(a,b)=>Arrange();Arrange();
+  }
+  Label L(string txt,float size,bool bold){var l=new Label{Text=txt,Font=Art.Font(size*s,bold?FontStyle.Bold:FontStyle.Regular),ForeColor=bold?p.Text:p.Dim,AutoSize=false,UseMnemonic=false};Controls.Add(l);return l;}
+  RoundButton B(string t,bool primary){var b=new RoundButton(t,primary){P=p,S=s};Controls.Add(b);return b;}
+  void LoadMonitor(){if(pick.SelectedIndex<0||pick.SelectedIndex>=screens.Length)return;facts=MonitorDiagnostics.Query(screens[pick.SelectedIndex]);identity.Text=facts.Model+" · "+facts.HashShort+(facts.UniqueIdentity?" · экземпляр Windows; ID может измениться при смене порта":" · уникальный ID недоступен, запись отключена");Reload();}
+  void Reload(){loaded=facts!=null&&facts.UniqueIdentity?store.Load(facts.ProfileId):new HistoryLoad();updating=true;list.Items.Clear();foreach(var r in loaded.Records)list.Items.Add(r.Row);if(list.Items.Count>0)list.SelectedIndex=0;updating=false;SelectionChanged();}
+  List<HistoryRecord> Selected(){return list.SelectedIndices.Cast<int>().Where(i=>i>=0&&i<loaded.Records.Count).Select(i=>loaded.Records[i]).ToList();}
+  void SelectionChanged(){var sel=Selected();save.Enabled=facts!=null&&facts.UniqueIdentity&&String.IsNullOrEmpty(loaded.Error);compare.Enabled=sel.Count==2;export.Enabled=sel.Count>0;delete.Enabled=sel.Count>0&&String.IsNullOrEmpty(loaded.Error);foreach(var b in new[]{save,compare,export,delete})b.Invalidate();
+   selection.Text="Записей: "+loaded.Records.Count+"  •  Выбрано: "+sel.Count+"  •  Ctrl/Shift — выбрать две";
+   details.Text=loaded.Error.Length>0?loaded.Error:sel.Count==0?"Пока нет снимков.\r\nСначала выполните ручную проверку и нажмите «Сохранить снимок».":sel.Count==1?sel[0].Summary().Replace("\n","\r\n").Replace("\r\r\n","\r\n"):"Выбрано "+sel.Count+" записи.\r\nДве записи можно сравнить рядом или экспортировать.";
+  }
+  void Add(){if(facts==null||!facts.UniqueIdentity)return;using(var d=new HistoryEditor(p,s,checklist.Done,checklist.Status.Length)){if(d.ShowDialog(this)!=DialogResult.OK)return;var latest=MonitorDiagnostics.Query(screens[pick.SelectedIndex]);if(!latest.UniqueIdentity||latest.ProfileId!=facts.ProfileId){MessageBox.Show(this,"Монитор изменился; обновите выбранный экран.","MonitorLab");LoadMonitor();return;}var mode=WindowsDisplay.Query(screens[pick.SelectedIndex]).Current;var rec=HistoryRecord.Create(d.EntryLabel,d.Stage,d.Manual,latest,mode,checklist);string err;if(!store.Append(facts.ProfileId,rec,out err)){MessageBox.Show(this,"Не удалось сохранить: "+err,"MonitorLab",MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}Reload();}}
+  void Compare(){var a=Selected().OrderBy(r=>r.TimeUtc).ToArray();if(a.Length!=2)return;using(var dlg=new HistoryCompareDialog(p,s,a[0],a[1]))dlg.ShowDialog(this);}
+  void Export(){var a=Selected().OrderBy(r=>r.TimeUtc).ToArray();if(a.Length==0)return;using(var d=new SaveFileDialog{Title="Экспорт выбранных ручных снимков",Filter="Текст (*.txt)|*.txt",FileName="MonitorLab-История.txt",InitialDirectory=Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),DefaultExt="txt",AddExtension=true,OverwritePrompt=true}){if(d.ShowDialog(this)!=DialogResult.OK)return;try{File.WriteAllText(d.FileName,String.Join("\r\n============================\r\n",a.Select(x=>x.Summary())),new UTF8Encoding(true));MessageBox.Show(this,"Экспорт сохранён.","MonitorLab");}catch(Exception ex){MessageBox.Show(this,"Не удалось сохранить: "+ex.Message,"MonitorLab");}}}
+  void Delete(){var a=Selected();if(a.Count==0||facts==null||!facts.UniqueIdentity)return;if(MessageBox.Show(this,"Удалить выбранные записи ("+a.Count+") из локальной истории этого монитора?","MonitorLab",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;string err;if(!store.DeleteSelected(facts.ProfileId,a.Select(x=>x.Id),out err))MessageBox.Show(this,"Не удалось удалить: "+err,"MonitorLab");Reload();}
+  void Arrange(){int m=(int)(18*s),W=ClientSize.Width,H=ClientSize.Height,bh=(int)(40*s),g=(int)(9*s),split=Math.Min(W/2,(int)(425*s));title.SetBounds(m,m,W-2*m,(int)(34*s));sub.SetBounds(m,m+(int)(38*s),W-2*m,(int)(32*s));pick.SetBounds(m,m+(int)(76*s),W-2*m,(int)(34*s));identity.SetBounds(m,m+(int)(117*s),W-2*m,(int)(45*s));selection.SetBounds(m,m+(int)(165*s),W-2*m,(int)(26*s));int top=m+(int)(193*s),y=H-m-bh;list.SetBounds(m,top,split-m,Math.Max(80,y-top-g));details.SetBounds(split+g,top,W-split-g-m,Math.Max(80,y-top-g));RoundButton[] bar={save,compare,export,delete,close};int bw=(W-2*m-4*g)/bar.Length;for(int i=0;i<bar.Length;i++)bar[i].SetBounds(m+i*(bw+g),y,Math.Max(40,bw),bh);}
+ }
+}

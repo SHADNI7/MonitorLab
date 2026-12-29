@@ -1,0 +1,29 @@
+﻿using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using System.Security.Cryptography;
+namespace MonitorLab{
+ [StructLayout(LayoutKind.Sequential)]struct IccLuid{public uint Low;public int High;}
+ sealed class IccFacts{public string Id="",Default="",Message="";public int Scope=-1;public IccLuid Adapter;public uint Source;public string[] Profiles=new string[0];public bool Writable{get{return Scope==1&&!String.IsNullOrEmpty(Default)&&Profiles.Contains(Default,StringComparer.OrdinalIgnoreCase);}}}
+ static class IccControl {
+ [DllImport("mscms.dll")]static extern int ColorProfileGetDisplayUserScope(IccLuid adapter,uint source,out int scope);
+ [DllImport("mscms.dll")]static extern int ColorProfileGetDisplayDefault(int scope,IccLuid adapter,uint source,int type,int subtype,out IntPtr name);
+ [DllImport("mscms.dll")]static extern int ColorProfileGetDisplayList(int scope,IccLuid adapter,uint source,out IntPtr list,out uint count);
+ [DllImport("mscms.dll",CharSet=CharSet.Unicode)]static extern int ColorProfileSetDisplayDefaultAssociation(int scope,string profile,int type,int subtype,IccLuid adapter,uint source);
+ [DllImport("kernel32.dll")]static extern IntPtr LocalFree(IntPtr p);
+ public static string ReadForActiveMode(Screen screen,MonitorFacts m){if(!m.UniqueIdentity)return "";try{var a=new IccLuid{Low=m.AdapterLow,High=m.AdapterHigh};int scope;if(ColorProfileGetDisplayUserScope(a,m.SourceId,out scope)!=0)return "";IntPtr ptr;int hr=ColorProfileGetDisplayDefault(scope,a,m.SourceId,0,m.ColorModeExact&&m.ColorMode=="HDR активен"?8:7,out ptr);try{return hr==0&&ptr!=IntPtr.Zero?Marshal.PtrToStringUni(ptr)??"":"";}finally{if(ptr!=IntPtr.Zero)LocalFree(ptr);}}catch{return "";}} public static IccFacts Read(Screen screen){var m=MonitorDiagnostics.Query(screen);var f=new IccFacts{Id=m.ProfileId,Adapter=new IccLuid{Low=m.AdapterLow,High=m.AdapterHigh},Source=m.SourceId};if(!m.UniqueIdentity){f.Message="Нет однозначной цели.";return f;}try{int scope,hr=ColorProfileGetDisplayUserScope(f.Adapter,f.Source,out scope);if(hr!=0){f.Message="Область профилей Windows не прочитана (0x"+hr.ToString("X8")+").";return f;}f.Scope=scope;IntPtr ptr;hr=ColorProfileGetDisplayDefault(scope,f.Adapter,f.Source,0,7,out ptr);try{if(hr==0&&ptr!=IntPtr.Zero)f.Default=Marshal.PtrToStringUni(ptr)??"";}finally{if(ptr!=IntPtr.Zero)LocalFree(ptr);}
+ uint n;hr=ColorProfileGetDisplayList(scope,f.Adapter,f.Source,out ptr,out n);try{if(hr==0&&ptr!=IntPtr.Zero&&n<10000){var list=new List<string>();for(int i=0;i<n;i++){IntPtr item=Marshal.ReadIntPtr(ptr,i*IntPtr.Size);if(item!=IntPtr.Zero)list.Add(Marshal.PtrToStringUni(item));}f.Profiles=list.Where(x=>!String.IsNullOrEmpty(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();}}finally{if(ptr!=IntPtr.Zero)LocalFree(ptr);}
+ f.Message=f.Writable?"Профили текущего пользователя; выбор только из связанных профилей SDR.":"Выбор здесь отключён: нет подтверждённого прежнего профиля текущего пользователя. Используйте управление цветом Windows вручную.";}catch(Exception ex){f.Message="API профилей недоступен: "+ex.GetType().Name;}return f;}
+ static string FileFor(string name){string path=Path.IsPathRooted(name)?name:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"spool","drivers","color",name);if(!File.Exists(path))throw new IOException("Файл профиля не найден.");string ext=Path.GetExtension(path);if(!String.Equals(ext,".icc",StringComparison.OrdinalIgnoreCase)&&!String.Equals(ext,".icm",StringComparison.OrdinalIgnoreCase))throw new IOException("Не ICC/ICM.");return path;}
+ static string Dir(string id){if(id.Length!=64||id.Any(x=>!Uri.IsHexDigit(x)))throw new InvalidOperationException("Неопределённая цель.");return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MonitorLab","IccBackup",id);}
+ static string Hash(string path){using(var s=File.OpenRead(path))using(var h=SHA256.Create())return Convert.ToBase64String(h.ComputeHash(s));}
+ public static string BackupName(string id){try{string p=Path.Combine(Dir(id),"profile.txt");return File.Exists(p)?File.ReadAllText(p):"";}catch{return "";}}
+ public static void Backup(IccFacts f){if(String.IsNullOrEmpty(f.Default)||String.IsNullOrEmpty(f.Id))throw new InvalidOperationException("Нет определённого активного профиля.");string source=FileFor(f.Default),dir=Dir(f.Id);Directory.CreateDirectory(dir);string note=Path.Combine(dir,"profile.txt"),file=Path.Combine(dir,"original.icc");if(File.Exists(note))return;File.Copy(source,file,true);File.WriteAllText(note,f.Default,Encoding.UTF8);}
+ public static void Apply(Screen screen,IccFacts original,string name,bool restore){IccFacts now=Read(screen);if(now.Id!=original.Id||!now.Writable||!now.Profiles.Contains(name,StringComparer.OrdinalIgnoreCase))throw new InvalidOperationException("Цель/область/список профилей изменились; отмена.");if(restore){if(!String.Equals(BackupName(now.Id),name,StringComparison.OrdinalIgnoreCase)||Hash(FileFor(name))!=Hash(Path.Combine(Dir(now.Id),"original.icc")))throw new InvalidOperationException("Копия отсутствует или установленный файл отличается; откройте Windows для ручного восстановления.");}else Backup(now);int hr=ColorProfileSetDisplayDefaultAssociation(1,name,0,7,now.Adapter,now.Source);if(hr!=0)throw new IOException("Windows отклонила выбор: 0x"+hr.ToString("X8"));IccFacts check=Read(screen);if(!String.Equals(check.Default,name,StringComparison.OrdinalIgnoreCase))throw new IOException("Windows не подтвердила новый профиль; резервная копия сохранена.");}
+ public static void Export(IccFacts f,string target){string n=BackupName(f.Id);if(String.IsNullOrEmpty(n))throw new IOException("Сначала создайте резервную копию.");File.Copy(Path.Combine(Dir(f.Id),"original.icc"),target,true);}
+ }
+}

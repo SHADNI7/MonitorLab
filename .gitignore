@@ -1,0 +1,12 @@
+# Build and local user/test data
+*.exe
+*.obj
+*.pdb
+*.zip
+*.icc
+*.icm
+QA*/
+Build/
+bin/
+obj/
+*.user
